@@ -33,13 +33,38 @@ window.__ModuleLoader__.load({
     /** Refetch the calendar at most this often. */
     const HOLIDAY_TTL_MS = 7 * 86_400_000;
     /**
-     * Calendar mirrors, tried in order. Both answer `Access-Control-Allow-Origin:
-     * *` and the app sets no CSP, so a renderer fetch needs no proxy.
+     * Calendar mirrors, tried in order. Mirrors are ordered by what this
+     * deployment could actually reach: `fastly.jsdelivr.net` answered with
+     * `Access-Control-Allow-Origin: *`, while `raw.githubusercontent.com` and
+     * `cdn.jsdelivr.net` failed TLS/connection here. The app sets no CSP, so a
+     * renderer fetch needs no proxy — it only needs a reachable mirror.
      */
     const HOLIDAY_SOURCES = [
-      (year) => `https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/${year}.json`,
+      (year) => `https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/${year}.json`,
       (year) => `https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/${year}.json`,
+      (year) => `https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/${year}.json`,
     ];
+    /** Attempts per refresh: one retry covers a transient intercepting proxy. */
+    const HOLIDAY_ATTEMPTS = 2;
+    /** Delay before the retry attempt. */
+    const HOLIDAY_RETRY_MS = 8_000;
+    /**
+     * Off-day snapshot shipped with the bundle, so the price tier is right even
+     * with no network at all (this machine cannot reach two of the three
+     * mirrors). A year fetched from the network wins over this snapshot.
+     * Source: holiday-cn, retrieved 2026-11-03.
+     */
+    const HOLIDAY_FALLBACK = {
+      2026: [
+        '2026-01-01', '2026-01-02', '2026-01-03',
+        '2026-02-15', '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20', '2026-02-21', '2026-02-22', '2026-02-23',
+        '2026-04-04', '2026-04-05', '2026-04-06',
+        '2026-05-01', '2026-05-02', '2026-05-03', '2026-05-04', '2026-05-05',
+        '2026-06-19', '2026-06-20', '2026-06-21',
+        '2026-09-25', '2026-09-26', '2026-09-27',
+        '2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04', '2026-10-05', '2026-10-06', '2026-10-07',
+      ],
+    };
     /** Shipped footer row above the card: Cordis badge 42px + 8px margin-top. */
     const CORDIS_ROW_PX = 50;
     /** Same row in the collapsed rail: the badge shrinks to a 36px circle. */
@@ -150,6 +175,8 @@ window.__ModuleLoader__.load({
       'price.unknown': '价格未知（{model}）',
       'price.calendar.auto': '节假日日历：已自动获取 {years} 年（{count} 天，更新于 {time}）',
       'price.calendar.manual': '节假日日历：使用手动列表（{count} 天）',
+      'price.calendar.snapshot': '节假日日历：网络不可达，使用内置快照 {years}（{count} 天）',
+      'price.calendar.snapshotExtra': '；{years} 年取自内置快照',
       'price.calendar.none': '节假日日历：尚未获取，仅按周六周日判定空闲时段',
       'price.tip': '按默认模型 {model}（每百万 tokens）：{tier} 输入 {input}、输出 {output}、缓存命中 {cacheHit}。高峰时段为北京时间工作日 9:00–12:00、14:00–18:00；其余时段（含周末与法定节假日）为空闲时段，价格是高峰的一半。价目来源 {source}',
       'context.used': '上下文已用',
@@ -176,8 +203,10 @@ window.__ModuleLoader__.load({
       'price.nextPeak': 'peak in {time}',
       'price.nextOffPeak': 'off-peak in {time}',
       'price.unknown': 'price unknown ({model})',
-      'price.calendar.auto': 'Holiday calendar: fetched automatically for {years} ({count} days, updated {time})',
+      'price.calendar.auto': 'Holiday calendar: fetched for {years} ({count} days, updated {time})',
       'price.calendar.manual': 'Holiday calendar: manual list ({count} days)',
+      'price.calendar.snapshot': 'Holiday calendar: no mirror reachable, using the built-in snapshot for {years} ({count} days)',
+      'price.calendar.snapshotExtra': '; {years} from the built-in snapshot',
       'price.calendar.none': 'Holiday calendar: not fetched yet — only weekends count as off-peak',
       'price.tip': 'Default model {model} (per million tokens): {tier} — input {input}, output {output}, cache hit {cacheHit}. Peak runs Beijing-time workdays 09:00–12:00 and 14:00–18:00; every other time (weekends and public holidays included) is off-peak at half the peak price. Rates from {source}',
       'context.used': 'Context used',
@@ -513,31 +542,68 @@ window.__ModuleLoader__.load({
      * Fetch one year's calendar from the first mirror that answers.
      *
      * @param year - Beijing calendar year.
-     * @returns off-day dates, or undefined when every mirror failed.
+     * @returns `{dates}` on success, or `{reason}` describing the last failure.
      */
     async function fetchHolidayYear(year) {
+      let reason = 'every mirror failed';
       for (const source of HOLIDAY_SOURCES) {
         try {
           const response = await fetch(source(year), { headers: { accept: 'application/json' } });
-          if (!response.ok) continue;
+          if (!response.ok) {
+            reason = `HTTP ${String(response.status)} from ${new URL(source(year)).host}`;
+            continue;
+          }
           const dates = holidaysFromDocument(await response.json());
-          if (dates.length > 0) return dates;
-        } catch {
-          // Try the next mirror.
+          if (dates.length > 0) return { dates };
+          reason = `no off days in ${new URL(source(year)).host}`;
+        } catch (error) {
+          reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
         }
       }
-      return undefined;
+      return { reason };
+    }
+
+    /**
+     * Merge network years over the shipped snapshot, one year at a time.
+     *
+     * A year fetched from the network replaces the snapshot for that year (its
+     * dates may have been adjusted); years only the snapshot knows survive.
+     *
+     * @param fetched - fetched or cached dates by year.
+     * @param fallback - snapshot dates by year.
+     * @returns `{dates, fromNetwork, fromSnapshot}` with year lists sorted.
+     */
+    function mergeHolidayYears(fetched, fallback) {
+      const network = fetched !== null && typeof fetched === 'object' ? fetched : {};
+      const snapshot = fallback !== null && typeof fallback === 'object' ? fallback : {};
+      const fromNetwork = [];
+      const fromSnapshot = [];
+      const dates = [];
+      const years = new Set([...Object.keys(network), ...Object.keys(snapshot)]);
+      for (const key of years) {
+        const year = Number(key);
+        if (!Number.isFinite(year)) continue;
+        const own = network[key];
+        const use = Array.isArray(own) && own.length > 0 ? own : Array.isArray(snapshot[key]) ? snapshot[key] : undefined;
+        if (use === undefined) continue;
+        dates.push(...use);
+        if (use === own) fromNetwork.push(year);
+        else fromSnapshot.push(year);
+      }
+      return { dates, fromNetwork: fromNetwork.sort(), fromSnapshot: fromSnapshot.sort() };
     }
 
     /**
      * Make sure the calendars the countdown can reach are cached.
      *
      * December pulls next year as well, because a countdown started in late
-     * December can cross the boundary.
+     * December can cross the boundary. A failed pass is retried once: an
+     * intercepting proxy on this network drops requests intermittently.
      *
-     * @returns every known off day plus how it was obtained.
+     * @param options - `attempts` and `retryDelayMs`, overridable for tests.
+     * @returns cached dates by year plus the last failure reason, if any.
      */
-    async function loadHolidays() {
+    async function loadHolidays({ attempts = HOLIDAY_ATTEMPTS, retryDelayMs = HOLIDAY_RETRY_MS } = {}) {
       const now = Date.now();
       const parts = beijingParts(now);
       const cache = readHolidayCache();
@@ -545,25 +611,31 @@ window.__ModuleLoader__.load({
       const needed = [parts.y];
       if (parts.m === 12 && parts.d >= 15) needed.push(parts.y + 1);
       let changed = false;
-      for (const year of needed) {
-        if (fresh && Array.isArray(cache.years[year])) continue;
-        const dates = await fetchHolidayYear(year);
-        if (dates === undefined) continue;
-        cache.years[year] = dates;
-        changed = true;
+      let reason = '';
+      for (let attempt = 0; attempt < Math.max(1, attempts); attempt += 1) {
+        if (attempt > 0 && retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        let failed = false;
+        for (const year of needed) {
+          if (Array.isArray(cache.years[year]) && (fresh || attempt > 0)) continue;
+          const result = await fetchHolidayYear(year);
+          if (result.dates === undefined) {
+            reason = result.reason ?? 'unknown failure';
+            failed = true;
+            continue;
+          }
+          cache.years[year] = result.dates;
+          changed = true;
+        }
+        if (!failed) {
+          reason = '';
+          break;
+        }
       }
       if (changed) {
         cache.fetchedAt = now;
         writeHolidayCache(cache);
       }
-      const dates = [];
-      for (const value of Object.values(cache.years)) if (Array.isArray(value)) dates.push(...value);
-      return {
-        dates,
-        years: Object.keys(cache.years).map((key) => Number(key)).filter((year) => Number.isFinite(year)).sort(),
-        fetchedAt: cache.fetchedAt,
-        ok: dates.length > 0,
-      };
+      return { years: cache.years, fetchedAt: cache.fetchedAt, error: reason };
     }
 
     /**
@@ -819,7 +891,7 @@ window.__ModuleLoader__.load({
       const [detail, setDetail] = React.useState('');
       const [now, setNow] = React.useState(() => Date.now());
       const [model, setModel] = React.useState(undefined);
-      const [holidays, setHolidays] = React.useState(() => ({ dates: [], years: [], fetchedAt: 0, ok: false }));
+      const [holidays, setHolidays] = React.useState(() => ({ years: {}, fetchedAt: 0, error: '' }));
       const [cardHeight, setCardHeight] = React.useState(0);
       const book = React.useMemo(readPriceBook, []);
       const loaderRef = React.useRef(load);
@@ -933,14 +1005,17 @@ window.__ModuleLoader__.load({
 
       // Public-holiday calendar: fetched by the plugin itself (weekends alone are
       // not enough — statutory holidays price at the off-peak rate too). Re-runs
-      // when the Beijing year rolls over; the fetch is cached for a week.
+      // when the Beijing year rolls over; the fetch is cached for a week, and the
+      // shipped snapshot keeps the tier correct when no mirror is reachable.
       React.useEffect(() => {
         let cancelled = false;
         void loadHolidays()
           .then((state) => {
             if (!cancelled) setHolidays(state);
           })
-          .catch(() => {});
+          .catch((error) => {
+            if (!cancelled) setHolidays({ years: {}, fetchedAt: 0, error: error instanceof Error ? error.message : String(error) });
+          });
         return () => {
           cancelled = true;
         };
@@ -1009,15 +1084,19 @@ window.__ModuleLoader__.load({
       const leftTip = tokenTip(tokensForMoney(regime, remaining));
 
       // --- price tier and countdown -------------------------------------
-      // A manual list in the price-book override wins; otherwise use the calendar
-      // the plugin fetched for itself.
+      // A manual list in the price-book override wins; otherwise use whatever the
+      // plugin could obtain: network years first, the shipped snapshot for the
+      // rest. The tier is therefore right even with every mirror unreachable.
       const manualHolidays = Array.isArray(book.holidays) ? book.holidays : [];
+      const merged = mergeHolidayYears(holidays.years, HOLIDAY_FALLBACK);
       const calendar =
         manualHolidays.length > 0
-          ? { source: 'manual', dates: manualHolidays, years: [], fetchedAt: 0 }
-          : holidays.ok
-            ? { source: 'auto', dates: holidays.dates, years: holidays.years, fetchedAt: holidays.fetchedAt }
-            : { source: 'none', dates: [], years: [], fetchedAt: 0 };
+          ? { source: 'manual', dates: manualHolidays, fromNetwork: [], fromSnapshot: [], fetchedAt: 0 }
+          : merged.fromNetwork.length > 0
+            ? { source: 'auto', dates: merged.dates, fromNetwork: merged.fromNetwork, fromSnapshot: merged.fromSnapshot, fetchedAt: holidays.fetchedAt }
+            : merged.fromSnapshot.length > 0
+              ? { source: 'snapshot', dates: merged.dates, fromNetwork: [], fromSnapshot: merged.fromSnapshot, fetchedAt: 0 }
+              : { source: 'none', dates: [], fromNetwork: [], fromSnapshot: [], fetchedAt: 0 };
       const effectiveBook = calendar.dates === book.holidays ? book : { ...book, holidays: calendar.dates };
       const tierAt = priceTierAt(now, effectiveBook);
       const change = nextTierChange(now, effectiveBook);
@@ -1050,16 +1129,21 @@ window.__ModuleLoader__.load({
             source: book.source,
           })
         : tr('price.unknown', { model: reportedModel ?? activeModel });
+      const calendarDetail = typeof holidays.error === 'string' && holidays.error !== '' ? `（${holidays.error}）` : '';
       const calendarTip =
         calendar.source === 'manual'
           ? tr('price.calendar.manual', { count: calendar.dates.length })
           : calendar.source === 'auto'
             ? tr('price.calendar.auto', {
-                years: calendar.years.join('/'),
+                years: calendar.fromNetwork.join('/'),
                 count: calendar.dates.length,
                 time: formatStamp(calendar.fetchedAt) || '—',
-              })
-            : tr('price.calendar.none');
+              }) +
+              (calendar.fromSnapshot.length > 0 ? tr('price.calendar.snapshotExtra', { years: calendar.fromSnapshot.join('/') }) : '') +
+              calendarDetail
+            : calendar.source === 'snapshot'
+              ? tr('price.calendar.snapshot', { years: calendar.fromSnapshot.join('/'), count: calendar.dates.length }) + calendarDetail
+              : tr('price.calendar.none');
       const priceRowTip = `${priceLine}\n${priceTip}\n${calendarTip}`;
       const switchRowTip = change === undefined ? switchLine : `${switchLine}（${endsAt}）\n${priceTip}\n${calendarTip}`;
 
@@ -1240,6 +1324,8 @@ window.__ModuleLoader__.load({
     exports.fetchHolidayYear = fetchHolidayYear;
     exports.loadHolidays = loadHolidays;
     exports.readHolidayCache = readHolidayCache;
+    exports.mergeHolidayYears = mergeHolidayYears;
+    exports.HOLIDAY_FALLBACK = HOLIDAY_FALLBACK;
     return module.exports;
   },
 });

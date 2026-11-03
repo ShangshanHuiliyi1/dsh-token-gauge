@@ -59,8 +59,11 @@ git clone https://github.com/ShangshanHuiliyi1/dsh-token-gauge.git
 - **当前价**：按**部署默认模型**（从 `session.modelCatalog()` 的 `default.model` 读取，读不到则用 `deepseek-flash`）显示该模型在当前时段的输入/输出单价（每百万 tokens）；缓存命中价、完整价目与来源在悬停提示里。
 - **模型名会归一化**：目录给的 id 可能是 `deepseek/deepseek-v4.1-flash`、`DeepSeek-V4.1-Flash-1017` 这类带 provider 前缀或带版本号的写法，卡片会依次按「去前缀 → 统一分隔符 → 精确匹配 → 包含匹配 → flash/pro 家族」映射到价目表的键；真的对不上才显示「价格未知」，且提示里会同时给出目录原名。
 - **倒计时**：每秒重算，显示距离下一次峰↔谷切换还有多久；悬停可看到切换的具体时刻。
-- **节假日日历插件自己取**：启动时自动拉取中国法定节假日（[holiday-cn](https://github.com/NateScarlet/holiday-cn) 数据集，先 `raw.githubusercontent.com`、失败再 `cdn.jsdelivr.net`），只取 `isOffDay: true` 的日期，缓存 7 天（localStorage 键 `dsh.token-gauge.holidays`），12 月中之后连下一年的日历一起取——跨年倒计时才不会把元旦当工作日。悬停提示里会写明日历来源与更新时刻。
-- **手动优先**：如果 `dsh.token-gauge.pricing` 里给了非空 `holidays`，就完全按手动的来（自动获取的结果不使用）。
+- **节假日日历插件自己取**：启动时自动拉取中国法定节假日（[holiday-cn](https://github.com/NateScarlet/holiday-cn) 数据集），只取 `isOffDay: true` 的日期，缓存 7 天（localStorage 键 `dsh.token-gauge.holidays`），12 月中之后连下一年的日历一起取——跨年倒计时才不会把元旦当工作日。
+  - 镜像按**本机可达性**排序：`fastly.jsdelivr.net` → `cdn.jsdelivr.net` → `raw.githubusercontent.com`（实测前两个里只有 fastly 在本机可用）；一轮全失败会自动重试一次。
+  - **内置快照兜底**：包里带了一份 2026 年休假日快照，网络全不可用时仍按假日判定；同一年若从网络取到，就用网络的（可能被官方调整过）。
+  - 悬停提示会写明「已自动获取 / 使用内置快照 / 手动列表」，失败时括号里附上具体原因（如 `TypeError: Failed to fetch`）。
+- **手动优先**：如果 `dsh.token-gauge.pricing` 里给了非空 `holidays`，就完全按手动的来（自动获取与快照都不使用）。
 - **时段规则**（官方文档）：北京时间**周一至周五（不含法定节假日）9:00–12:00、14:00–18:00** 为高峰，其余时段（含周末与节假日全天）为空闲时段，**空闲价 = 高峰价的一半**。调休上班的周末按官方措辞仍算空闲。
 
 内置价目（每百万 tokens，2026-10-28 取自官方文档）：
