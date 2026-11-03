@@ -28,6 +28,24 @@ window.__ModuleLoader__.load({
     const CREDIT_STORAGE_KEY = 'dsh.token-gauge.credit';
     /** Optional price-book override (models / windows / holidays / model). */
     const PRICE_OVERRIDE_KEY = 'dsh.token-gauge.pricing';
+    /** Cached Chinese public-holiday calendars, keyed by year. */
+    const HOLIDAY_STORAGE_KEY = 'dsh.token-gauge.holidays';
+    /** Refetch the calendar at most this often. */
+    const HOLIDAY_TTL_MS = 7 * 86_400_000;
+    /**
+     * Calendar mirrors, tried in order. Both answer `Access-Control-Allow-Origin:
+     * *` and the app sets no CSP, so a renderer fetch needs no proxy.
+     */
+    const HOLIDAY_SOURCES = [
+      (year) => `https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/${year}.json`,
+      (year) => `https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/${year}.json`,
+    ];
+    /** Shipped footer row above the card: Cordis badge 42px + 8px margin-top. */
+    const CORDIS_ROW_PX = 50;
+    /** Same row in the collapsed rail: the badge shrinks to a 36px circle. */
+    const CORDIS_ROW_RAIL_PX = 36;
+    /** Breathing space between the Cordis row and the card. */
+    const CARD_GAP_PX = 6;
     /** Balance polling period while the page is visible. */
     const REFRESH_MS = 120_000;
     /** Countdown tick; only the price rows re-read it. */
@@ -76,12 +94,12 @@ window.__ModuleLoader__.load({
      *
      * The card keeps its natural height (numbers, bar, top-up stamp, price tier,
      * countdown): pinning a fixed height once clipped the bar and hid the stamp.
-     * The reserve is the shipped footer row (Cordis badge: `height:42px` plus
-     * `margin-top:8px` = 50px) plus the card plus a breathing gap; both numbers
-     * are custom properties.
+     * The reserved band is measured at runtime from the card itself, so it is
+     * exactly `card + shipped footer row (Cordis badge) + gap` — the CSS values
+     * below are only the first-paint fallback before that measurement lands.
      */
     const CSS = [
-      `.${CLASS.anchor}{position:relative;flex:0 0 0;align-self:flex-end;width:0;min-width:0;min-height:var(--dsh-token-gauge-reserve,176px);overflow:visible}`,
+      `.${CLASS.anchor}{position:relative;flex:0 0 0;align-self:flex-end;width:0;min-width:0;min-height:var(--dsh-token-gauge-reserve,156px);overflow:visible}`,
       `.${CLASS.anchorRail}{min-height:var(--dsh-token-gauge-reserve-rail,76px)}`,
       `.${CLASS.card}{position:absolute;left:0;bottom:0;box-sizing:border-box;width:216px;padding:8px 10px;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-panel,0 8px 24px rgba(0,0,0,.18));color:var(--dsw-alias-label-secondary);font-size:11px;line-height:16px;display:flex;flex-direction:column;align-items:stretch;gap:5px;pointer-events:auto;cursor:pointer;text-align:left}`,
       `.${CLASS.card}:hover{border-color:var(--dsw-alias-border-l2)}`,
@@ -130,6 +148,9 @@ window.__ModuleLoader__.load({
       'price.nextPeak': '{time} 后转峰价',
       'price.nextOffPeak': '{time} 后转谷价',
       'price.unknown': '价格未知（{model}）',
+      'price.calendar.auto': '节假日日历：已自动获取 {years} 年（{count} 天，更新于 {time}）',
+      'price.calendar.manual': '节假日日历：使用手动列表（{count} 天）',
+      'price.calendar.none': '节假日日历：尚未获取，仅按周六周日判定空闲时段',
       'price.tip': '按默认模型 {model}（每百万 tokens）：{tier} 输入 {input}、输出 {output}、缓存命中 {cacheHit}。高峰时段为北京时间工作日 9:00–12:00、14:00–18:00；其余时段（含周末与法定节假日）为空闲时段，价格是高峰的一半。价目来源 {source}',
       'context.used': '上下文已用',
       'context.unit': 'tokens',
@@ -155,6 +176,9 @@ window.__ModuleLoader__.load({
       'price.nextPeak': 'peak in {time}',
       'price.nextOffPeak': 'off-peak in {time}',
       'price.unknown': 'price unknown ({model})',
+      'price.calendar.auto': 'Holiday calendar: fetched automatically for {years} ({count} days, updated {time})',
+      'price.calendar.manual': 'Holiday calendar: manual list ({count} days)',
+      'price.calendar.none': 'Holiday calendar: not fetched yet — only weekends count as off-peak',
       'price.tip': 'Default model {model} (per million tokens): {tier} — input {input}, output {output}, cache hit {cacheHit}. Peak runs Beijing-time workdays 09:00–12:00 and 14:00–18:00; every other time (weekends and public holidays included) is off-peak at half the peak price. Rates from {source}',
       'context.used': 'Context used',
       'context.unit': 'tokens',
@@ -442,6 +466,106 @@ window.__ModuleLoader__.load({
       return `¥${String(Math.round(value * 100) / 100)}`;
     }
 
+    /** Cached calendars: `{ years: { 2026: ['2026-01-01', ...] }, fetchedAt }`. */
+    function readHolidayCache() {
+      try {
+        const parsed = JSON.parse(window.localStorage.getItem(HOLIDAY_STORAGE_KEY) ?? 'null');
+        if (parsed === null || typeof parsed !== 'object') return { years: {}, fetchedAt: 0 };
+        const years = parsed.years !== null && typeof parsed.years === 'object' ? parsed.years : {};
+        return { years, fetchedAt: typeof parsed.fetchedAt === 'number' ? parsed.fetchedAt : 0 };
+      } catch {
+        return { years: {}, fetchedAt: 0 };
+      }
+    }
+
+    function writeHolidayCache(cache) {
+      try {
+        window.localStorage.setItem(HOLIDAY_STORAGE_KEY, JSON.stringify(cache));
+      } catch {
+        // A blocked storage only costs a refetch next time.
+      }
+    }
+
+    /**
+     * Off days of one `holiday-cn` year document.
+     *
+     * The dataset lists every special date with `isOffDay`; only true marks a
+     * day that prices at the off-peak rate. Adjusted working weekends are left
+     * out on purpose: the published rule prices weekends as off-peak regardless.
+     *
+     * @param document - parsed JSON, or anything else.
+     * @returns `YYYY-MM-DD` strings, de-duplicated and sorted.
+     */
+    function holidaysFromDocument(document) {
+      const days = Array.isArray(document?.days) ? document.days : [];
+      const seen = new Set();
+      for (const day of days) {
+        if (day === null || typeof day !== 'object') continue;
+        if (day.isOffDay !== true) continue;
+        const date = day.date;
+        if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+        seen.add(date);
+      }
+      return [...seen].sort();
+    }
+
+    /**
+     * Fetch one year's calendar from the first mirror that answers.
+     *
+     * @param year - Beijing calendar year.
+     * @returns off-day dates, or undefined when every mirror failed.
+     */
+    async function fetchHolidayYear(year) {
+      for (const source of HOLIDAY_SOURCES) {
+        try {
+          const response = await fetch(source(year), { headers: { accept: 'application/json' } });
+          if (!response.ok) continue;
+          const dates = holidaysFromDocument(await response.json());
+          if (dates.length > 0) return dates;
+        } catch {
+          // Try the next mirror.
+        }
+      }
+      return undefined;
+    }
+
+    /**
+     * Make sure the calendars the countdown can reach are cached.
+     *
+     * December pulls next year as well, because a countdown started in late
+     * December can cross the boundary.
+     *
+     * @returns every known off day plus how it was obtained.
+     */
+    async function loadHolidays() {
+      const now = Date.now();
+      const parts = beijingParts(now);
+      const cache = readHolidayCache();
+      const fresh = now - cache.fetchedAt < HOLIDAY_TTL_MS;
+      const needed = [parts.y];
+      if (parts.m === 12 && parts.d >= 15) needed.push(parts.y + 1);
+      let changed = false;
+      for (const year of needed) {
+        if (fresh && Array.isArray(cache.years[year])) continue;
+        const dates = await fetchHolidayYear(year);
+        if (dates === undefined) continue;
+        cache.years[year] = dates;
+        changed = true;
+      }
+      if (changed) {
+        cache.fetchedAt = now;
+        writeHolidayCache(cache);
+      }
+      const dates = [];
+      for (const value of Object.values(cache.years)) if (Array.isArray(value)) dates.push(...value);
+      return {
+        dates,
+        years: Object.keys(cache.years).map((key) => Number(key)).filter((year) => Number.isFinite(year)).sort(),
+        fetchedAt: cache.fetchedAt,
+        ok: dates.length > 0,
+      };
+    }
+
     /**
      * The price book merged with the user's localStorage overrides.
      *
@@ -695,11 +819,37 @@ window.__ModuleLoader__.load({
       const [detail, setDetail] = React.useState('');
       const [now, setNow] = React.useState(() => Date.now());
       const [model, setModel] = React.useState(undefined);
+      const [holidays, setHolidays] = React.useState(() => ({ dates: [], years: [], fetchedAt: 0, ok: false }));
+      const [cardHeight, setCardHeight] = React.useState(0);
       const book = React.useMemo(readPriceBook, []);
       const loaderRef = React.useRef(load);
       loaderRef.current = load;
       const modelLoaderRef = React.useRef(loadModel);
       modelLoaderRef.current = loadModel;
+      const observerRef = React.useRef(null);
+      // Measure the card so the reserved band fits it exactly: a hardcoded number
+      // either leaves a blank strip under the workspace list or overlaps Cordis.
+      const measureCard = React.useCallback((element) => {
+        observerRef.current?.disconnect();
+        observerRef.current = null;
+        if (element === null || typeof ResizeObserver !== 'function') return;
+        const read = () => {
+          const height = Math.round(element.getBoundingClientRect().height);
+          setCardHeight((previous) => (previous === height ? previous : height));
+        };
+        read();
+        const observer = new ResizeObserver(read);
+        observer.observe(element);
+        observerRef.current = observer;
+      }, []);
+      React.useEffect(
+        () => () => {
+          observerRef.current?.disconnect();
+          observerRef.current = null;
+        },
+        [],
+      );
+      const yearNow = beijingParts(now).y;
 
       const tick = React.useCallback(async () => {
         const loader = loaderRef.current;
@@ -781,22 +931,44 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
+      // Public-holiday calendar: fetched by the plugin itself (weekends alone are
+      // not enough — statutory holidays price at the off-peak rate too). Re-runs
+      // when the Beijing year rolls over; the fetch is cached for a week.
+      React.useEffect(() => {
+        let cancelled = false;
+        void loadHolidays()
+          .then((state) => {
+            if (!cancelled) setHolidays(state);
+          })
+          .catch(() => {});
+        return () => {
+          cancelled = true;
+        };
+      }, [yearNow]);
+
       // Nothing read yet and nothing stored: stay out of the way until we know.
       if (regime === null && problem === null) return null;
 
       const anchorClass = wide === false ? `${CLASS.anchor} ${CLASS.anchorRail}` : CLASS.anchor;
       const cardClass = wide === false ? `${CLASS.card} ${CLASS.rail}` : CLASS.card;
+      // Reserved band = Cordis row + measured card + gap, so the workspace list
+      // keeps every pixel the card does not need.
+      const anchorStyle =
+        cardHeight > 0
+          ? { minHeight: `${String(cardHeight + (wide === false ? CORDIS_ROW_RAIL_PX : CORDIS_ROW_PX) + CARD_GAP_PX)}px` }
+          : undefined;
       if (regime === null) {
         const reason = problem === 'missing' ? tr('credit.missing.tip') : tr('credit.unavailable.tip');
         const tip = detail === '' ? reason : `${reason}\n${detail}`;
         return React.createElement(
           'div',
-          { className: anchorClass, 'data-dsh-token-gauge': 'credit' },
+          { className: anchorClass, style: anchorStyle, 'data-dsh-token-gauge': 'credit' },
           React.createElement(
             'button',
             {
               type: 'button',
               className: cardClass,
+              ref: measureCard,
               onClick: () => {
                 void tick();
               },
@@ -837,8 +1009,18 @@ window.__ModuleLoader__.load({
       const leftTip = tokenTip(tokensForMoney(regime, remaining));
 
       // --- price tier and countdown -------------------------------------
-      const tierAt = priceTierAt(now, book);
-      const change = nextTierChange(now, book);
+      // A manual list in the price-book override wins; otherwise use the calendar
+      // the plugin fetched for itself.
+      const manualHolidays = Array.isArray(book.holidays) ? book.holidays : [];
+      const calendar =
+        manualHolidays.length > 0
+          ? { source: 'manual', dates: manualHolidays, years: [], fetchedAt: 0 }
+          : holidays.ok
+            ? { source: 'auto', dates: holidays.dates, years: holidays.years, fetchedAt: holidays.fetchedAt }
+            : { source: 'none', dates: [], years: [], fetchedAt: 0 };
+      const effectiveBook = calendar.dates === book.holidays ? book : { ...book, holidays: calendar.dates };
+      const tierAt = priceTierAt(now, effectiveBook);
+      const change = nextTierChange(now, effectiveBook);
       const reportedModel = model ?? book.model;
       const modelKey = resolveModelKey(reportedModel, book) ?? resolveModelKey('deepseek-flash', book);
       const activeModel = modelKey ?? reportedModel ?? 'deepseek-flash';
@@ -868,17 +1050,28 @@ window.__ModuleLoader__.load({
             source: book.source,
           })
         : tr('price.unknown', { model: reportedModel ?? activeModel });
-      const priceRowTip = `${priceLine}\n${priceTip}`;
-      const switchRowTip = change === undefined ? switchLine : `${switchLine}（${endsAt}）\n${priceTip}`;
+      const calendarTip =
+        calendar.source === 'manual'
+          ? tr('price.calendar.manual', { count: calendar.dates.length })
+          : calendar.source === 'auto'
+            ? tr('price.calendar.auto', {
+                years: calendar.years.join('/'),
+                count: calendar.dates.length,
+                time: formatStamp(calendar.fetchedAt) || '—',
+              })
+            : tr('price.calendar.none');
+      const priceRowTip = `${priceLine}\n${priceTip}\n${calendarTip}`;
+      const switchRowTip = change === undefined ? switchLine : `${switchLine}（${endsAt}）\n${priceTip}\n${calendarTip}`;
 
       return React.createElement(
         'div',
-        { className: anchorClass, 'data-dsh-token-gauge': 'credit' },
+        { className: anchorClass, style: anchorStyle, 'data-dsh-token-gauge': 'credit' },
         React.createElement(
           'button',
           {
             type: 'button',
             className: cardClass,
+            ref: measureCard,
             onClick: () => {
               void tick();
             },
@@ -1043,6 +1236,10 @@ window.__ModuleLoader__.load({
     exports.PRICE_BOOK = PRICE_BOOK;
     exports.resolveModelKey = resolveModelKey;
     exports.normalizeName = normalizeName;
+    exports.holidaysFromDocument = holidaysFromDocument;
+    exports.fetchHolidayYear = fetchHolidayYear;
+    exports.loadHolidays = loadHolidays;
+    exports.readHolidayCache = readHolidayCache;
     return module.exports;
   },
 });
