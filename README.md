@@ -57,7 +57,9 @@ git clone https://github.com/ShangshanHuiliyi1/dsh-token-gauge.git
 ```
 
 - **当前价**：按**部署默认模型**（从 `session.modelCatalog()` 的 `default.model` 读取，读不到则用 `deepseek-flash`）显示该模型在当前时段的输入/输出单价（每百万 tokens）；缓存命中价、完整价目与来源在悬停提示里。
-- **模型名会归一化**：目录给的 id 可能是 `deepseek/deepseek-v4.1-flash`、`DeepSeek-V4.1-Flash-1017` 这类带 provider 前缀或带版本号的写法，卡片会依次按「去前缀 → 统一分隔符 → 精确匹配 → 包含匹配 → flash/pro 家族」映射到价目表的键；真的对不上才显示「价格未知」，且提示里会同时给出目录原名。
+- **模型名会归一化**：目录给的 id 可能是 `deepseek/deepseek-v4.1-flash`、`DeepSeek-V4.1-Flash-1017` 这类带 provider 前缀或带版本号的写法，卡片会依次按「去前缀 → 统一分隔符 → 精确匹配 → 包含匹配 → **同厂商** flash/pro 家族」映射到价目表的键。
+- **绝不借用别家单价**：家族兜底只在同一厂商前缀内生效（`DeepSeek-V4-Pro-0813` → DeepSeek Pro 可以；`kimi-k3.1-pro` → DeepSeek Pro **不行**）。价目表里没有的模型就显示「实测 ¥x/M」——本账户实测均价（充值后花费 ÷ 同期计费 tokens）；连这个都没有才显示「价格未知（模型名）」。
+- **没有峰谷的模型不显示倒计时**：模型条目写 `schedule: false`（配 `flat` 单价）就按固定单价显示，不再套用 DeepSeek 的峰谷时段。
 - **倒计时**：每秒重算，显示距离下一次峰↔谷切换还有多久；悬停可看到切换的具体时刻。
 - **节假日日历插件自己取**：启动时自动拉取中国法定节假日（[holiday-cn](https://github.com/NateScarlet/holiday-cn) 数据集），只取 `isOffDay: true` 的日期，缓存 7 天（localStorage 键 `dsh.token-gauge.holidays`），12 月中之后连下一年的日历一起取——跨年倒计时才不会把元旦当工作日。
   - 镜像按**本机可达性**排序：`fastly.jsdelivr.net` → `cdn.jsdelivr.net` → `raw.githubusercontent.com`（实测前两个里只有 fastly 在本机可用）；一轮全失败会自动重试一次。
@@ -81,7 +83,9 @@ git clone https://github.com/ShangshanHuiliyi1/dsh-token-gauge.git
 localStorage.setItem('dsh.token-gauge.pricing', JSON.stringify({
   model: 'deepseek-v4-pro',                 // 强制指定要显示哪个模型的价
   models: {                                 // 覆盖/新增模型（单位：元/百万 tokens）
-    'deepseek-flash': { peak: { cacheHit: 0.04, input: 2, output: 8 }, offPeak: { cacheHit: 0.02, input: 1, output: 4 } }
+    'deepseek-flash': { peak: { cacheHit: 0.04, input: 2, output: 8 }, offPeak: { cacheHit: 0.02, input: 1, output: 4 } },
+    // 没有峰谷差价的模型：schedule:false + flat，卡片按固定单价显示并隐藏倒计时
+    'kimi-k3': { schedule: false, flat: { cacheHit: 0.5, input: 4, output: 16 } }
   },
   peakWindows: [[9, 12], [14, 18]],         // 北京时间，[起, 止)
   holidays: ['2026-10-01', '2026-10-02']    // 全天按空闲价计的日期（YYYY-MM-DD，北京时间）

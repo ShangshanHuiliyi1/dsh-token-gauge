@@ -173,6 +173,11 @@ window.__ModuleLoader__.load({
       'price.nextPeak': '{time} 后转峰价',
       'price.nextOffPeak': '{time} 后转谷价',
       'price.unknown': '价格未知（{model}）',
+      'price.unknown.tip': '模型 {model} 不在内置价目表，且本账户暂无可测量的消费，无法给出单价。可在 localStorage 键 dsh.token-gauge.pricing 里补一条 models 配置。',
+      'price.observed': '实测 {price}/M',
+      'price.observed.tip': '{model} 不在内置价目表，所以没有套用其他厂商的单价。这里显示的是本账户实测均价 {price} / 百万 tokens（本次充值后花费 ÷ 同期计费 tokens）。要显示官方单价，在 dsh.token-gauge.pricing 里补一条 models 配置。',
+      'price.flat': '单价',
+      'price.flat.tip': '{model} 没有峰谷差价，按固定单价显示（每百万 tokens）：输入 {input}、输出 {output}、缓存命中 {cacheHit}。价目来源 {source}',
       'price.calendar.auto': '节假日日历：已自动获取 {years} 年（{count} 天，更新于 {time}）',
       'price.calendar.manual': '节假日日历：使用手动列表（{count} 天）',
       'price.calendar.snapshot': '节假日日历：网络不可达，使用内置快照 {years}（{count} 天）',
@@ -203,6 +208,11 @@ window.__ModuleLoader__.load({
       'price.nextPeak': 'peak in {time}',
       'price.nextOffPeak': 'off-peak in {time}',
       'price.unknown': 'price unknown ({model})',
+      'price.unknown.tip': 'Model {model} is not in the built-in price book and this account has nothing measurable yet, so no rate can be derived. Add a models entry under dsh.token-gauge.pricing.',
+      'price.observed': 'observed {price}/M',
+      'price.observed.tip': '{model} is not in the built-in price book, so no other vendor\'s rates are applied. This is the account\'s observed average: {price} per million tokens (spend since the top-up ÷ billed tokens). Add a models entry under dsh.token-gauge.pricing to show an official rate.',
+      'price.flat': 'rate',
+      'price.flat.tip': '{model} has a flat rate (no peak/off-peak): input {input}, output {output}, cache hit {cacheHit} per million tokens. Rates from {source}',
       'price.calendar.auto': 'Holiday calendar: fetched for {years} ({count} days, updated {time})',
       'price.calendar.manual': 'Holiday calendar: manual list ({count} days)',
       'price.calendar.snapshot': 'Holiday calendar: no mirror reachable, using the built-in snapshot for {years} ({count} days)',
@@ -399,10 +409,16 @@ window.__ModuleLoader__.load({
       if (exact !== undefined) return exact.key;
       const contains = normalized.find((entry) => target.includes(entry.value) || entry.value.includes(target));
       if (contains !== undefined) return contains.key;
-      // Family fallback: pro first (a name mentioning both bills at pro rates).
+      // Family fallback, same vendor only: `DeepSeek-V4-Pro-0813` is DeepSeek Pro,
+      // but `kimi-k3.1-pro` is a different vendor's "pro" and must not borrow
+      // DeepSeek Pro's rates. The vendor tag is a key's first segment.
       for (const family of ['pro', 'flash']) {
         if (!target.includes(family)) continue;
-        const member = normalized.find((entry) => entry.value.includes(family));
+        const member = normalized.find((entry) => {
+          if (!entry.value.includes(family)) return false;
+          const vendor = entry.value.split('-')[0] ?? '';
+          return vendor !== '' && target.includes(vendor);
+        });
         if (member !== undefined) return member.key;
       }
       return undefined;
@@ -1101,34 +1117,46 @@ window.__ModuleLoader__.load({
       const tierAt = priceTierAt(now, effectiveBook);
       const change = nextTierChange(now, effectiveBook);
       const reportedModel = model ?? book.model;
-      const modelKey = resolveModelKey(reportedModel, book) ?? resolveModelKey('deepseek-flash', book);
+      // A named model that is not in the book gets NO list price: substituting
+      // another vendor's rates (Kimi K3.1 Pro once borrowed DeepSeek Pro's
+      // numbers through the `pro` family match) is worse than admitting the gap.
+      const modelKey = reportedModel === undefined ? resolveModelKey('deepseek-flash', book) : resolveModelKey(reportedModel, book);
+      const entry = modelKey === undefined ? undefined : book.models?.[modelKey];
       const activeModel = modelKey ?? reportedModel ?? 'deepseek-flash';
-      const rates = modelKey === undefined ? undefined : book.models?.[modelKey]?.[tierAt];
+      // `schedule: false` marks a model without peak/off-peak pricing (a flat rate).
+      const scheduled = entry === undefined ? false : entry.schedule !== false;
+      const rates = entry === undefined ? undefined : (entry[tierAt] ?? entry.flat);
       const tierName = tierAt === 'peak' ? tr('price.peak') : tr('price.offPeak');
-      const priceLine = rates
-        ? `${tierName} ${tr('price.input')} ${formatPrice(rates.input)} · ${tr('price.output')} ${formatPrice(rates.output)} /M`
-        : tr('price.unknown', { model: activeModel });
-      const countdown = change === undefined ? '' : formatCountdown(change.at - now);
-      const switchLine =
-        change === undefined
-          ? ''
-          : tr(change.tier === 'peak' ? 'price.nextPeak' : 'price.nextOffPeak', { time: countdown });
+      // Fall back to what this account actually pays, which is vendor-agnostic.
+      const observedPrice = creditPrice(regime) * 1e6;
+      const observedLine = Number.isFinite(observedPrice) ? tr('price.observed', { price: formatPrice(observedPrice) }) : '';
+      const priceLine =
+        rates !== undefined
+          ? `${scheduled ? tierName : tr('price.flat')} ${tr('price.input')} ${formatPrice(rates.input)} · ${tr('price.output')} ${formatPrice(rates.output)} /M`
+          : observedLine !== ''
+            ? observedLine
+            : tr('price.unknown', { model: activeModel });
+      const countdown = change === undefined || !scheduled ? '' : formatCountdown(change.at - now);
+      const switchLine = countdown === '' ? '' : tr(change.tier === 'peak' ? 'price.nextPeak' : 'price.nextOffPeak', { time: countdown });
       const endsAt = change === undefined ? '' : formatStamp(change.at);
       // The catalogue id and the priced name can differ; say so on hover.
       const modelLabel =
         reportedModel !== undefined && normalizeName(reportedModel) !== normalizeName(activeModel)
           ? `${activeModel}（${reportedModel}）`
           : activeModel;
-      const priceTip = rates
-        ? tr('price.tip', {
-            model: modelLabel,
-            tier: tierName,
-            input: formatPrice(rates.input),
-            output: formatPrice(rates.output),
-            cacheHit: formatPrice(rates.cacheHit),
-            source: book.source,
-          })
-        : tr('price.unknown', { model: reportedModel ?? activeModel });
+      const priceTip =
+        rates !== undefined
+          ? tr(scheduled ? 'price.tip' : 'price.flat.tip', {
+              model: modelLabel,
+              tier: tierName,
+              input: formatPrice(rates.input),
+              output: formatPrice(rates.output),
+              cacheHit: formatPrice(rates.cacheHit),
+              source: book.source,
+            })
+          : observedLine !== ''
+            ? tr('price.observed.tip', { model: reportedModel ?? activeModel, price: formatPrice(observedPrice) })
+            : tr('price.unknown.tip', { model: reportedModel ?? activeModel });
       const calendarDetail = typeof holidays.error === 'string' && holidays.error !== '' ? `（${holidays.error}）` : '';
       const calendarTip =
         calendar.source === 'manual'
@@ -1145,7 +1173,7 @@ window.__ModuleLoader__.load({
               ? tr('price.calendar.snapshot', { years: calendar.fromSnapshot.join('/'), count: calendar.dates.length }) + calendarDetail
               : tr('price.calendar.none');
       const priceRowTip = `${priceLine}\n${priceTip}\n${calendarTip}`;
-      const switchRowTip = change === undefined ? switchLine : `${switchLine}（${endsAt}）\n${priceTip}\n${calendarTip}`;
+      const switchRowTip = countdown === '' ? '' : `${switchLine}（${endsAt}）\n${priceTip}\n${calendarTip}`;
 
       return React.createElement(
         'div',
